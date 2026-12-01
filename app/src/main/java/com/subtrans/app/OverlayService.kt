@@ -82,6 +82,9 @@ class OverlayService : Service() {
         private const val FRAME_DIFF_THRESHOLD = 4.0
         private const val BUBBLE_FADE_MS = 3000L
         private const val BUSY_TIMEOUT_MS = 10_000L
+        private const val AI_COOLDOWN_MS = 15_000L
+        private const val RECENT_PAIRS_MAX = 8
+        private const val WATERMARK_MIN_CHANGES = 4
         private const val COLOR_IDLE = 0xFF1E88E5.toInt()
         private const val COLOR_AUTO = 0xFF43A047.toInt()
         private const val COLOR_BUSY = 0xFFFB8C00.toInt()
@@ -128,6 +131,10 @@ class OverlayService : Service() {
     private var pendingText: String? = null
     private var pendingBounds: Rect? = null
     private var lastAiErrorToast = 0L
+    private var aiCooldownUntil = 0L
+    private val staticLineHits = LinkedHashMap<String, Int>()
+    private val detectedWatermarks = LinkedHashSet<String>()
+    private var lastWatermarkContext = ""
 
     private var busy = false
     private var busySince = 0L
@@ -281,13 +288,21 @@ class OverlayService : Service() {
         recentPairs.clear()
         pendingText = null
         lastText = ""
+        resetWatermarkTracker()
     }
 
     private fun setupAi() {
         gemini?.close()
         gemini = if (prefs.aiOn && prefs.aiKey.isNotBlank()) GeminiTranslator(prefs.aiKey, prefs.aiModel) else null
+        aiCooldownUntil = 0L
         cache.clear()
         lastText = ""
+    }
+
+    private fun resetWatermarkTracker() {
+        staticLineHits.clear()
+        detectedWatermarks.clear()
+        lastWatermarkContext = ""
     }
 
     // ---------------- Screen capture ----------------
@@ -353,6 +368,7 @@ class OverlayService : Service() {
         capW = w
         capH = h
         lastSignature = null
+        resetWatermarkTracker()
         bg.post {
             synchronized(frameLock) {
                 latestImage?.close()
@@ -509,6 +525,8 @@ class OverlayService : Service() {
                 main.post { translateWithVision(jpeg, bounds, fromAuto) }
                 return@post
             }
+            val origW = grab?.bitmap?.width ?: 0
+            val origH = grab?.bitmap?.height ?: 0
             val ocrBmp = if (grab != null && !unchanged && enhance) {
                 Lang.enhanceForOcr(grab.bitmap).also { grab.bitmap.recycle() }
             } else {
@@ -533,10 +551,21 @@ class OverlayService : Service() {
                     }
                     return@onMain
                 }
+                val bmpW = ocrBmp.width
+                val bmpH = ocrBmp.height
+                val scaleX = if (bmpW > 0 && origW > 0) origW.toFloat() / bmpW else 1f
+                val scaleY = if (bmpH > 0 && origH > 0) origH.toFloat() / bmpH else 1f
                 rec.process(InputImage.fromBitmap(ocrBmp, 0))
                     .addOnSuccessListener { result ->
-                        val (text, bounds) = cleanText(result)
-                        bounds?.offset(grab.left, grab.top)
+                        val (text, rawBounds) = cleanText(result, bmpW, bmpH)
+                        val bounds = rawBounds?.let {
+                            Rect(
+                                (it.left * scaleX).toInt() + grab.left,
+                                (it.top * scaleY).toInt() + grab.top,
+                                (it.right * scaleX).toInt() + grab.left,
+                                (it.bottom * scaleY).toInt() + grab.top
+                            )
+                        }
                         handleText(text, bounds, fromAuto)
                     }
                     .addOnFailureListener {
@@ -585,8 +614,8 @@ class OverlayService : Service() {
         }
     }
 
-    /** รวมบรรทัดซับเป็นข้อความเดียว และคืนกรอบรวมของซับ (พิกัดในภาพที่ตัด) */
-    private fun cleanText(result: Text): Pair<String, Rect?> {
+    /** รวมบรรทัดซับเป็นข้อความเดียว ตัดลายน้ำ/ขยะ OCR และคืนกรอบรวมของซับ (พิกัดในภาพที่ตัด) */
+    private fun cleanText(result: Text, bmpW: Int, bmpH: Int): Pair<String, Rect?> {
         val cjk = Lang.isCjk(lang)
         val minLetters = if (cjk) 1 else 2
         val all = result.textBlocks.flatMap { it.lines }
@@ -594,9 +623,52 @@ class OverlayService : Service() {
             .filter { line -> line.confidence <= 0f || line.confidence >= MIN_LINE_CONFIDENCE }
             .filter { line -> line.text.trim().count { it.isLetter() } >= minLetters }
         if (all.isEmpty()) return "" to null
+
+        // ตรวจจับลายน้ำที่ค้างตำแหน่งเดิมข้ามหลายประโยค (เช่น "SUP")
+        val shortCandidates = mutableListOf<Pair<String, String>>() // key -> normText
+        val otherTexts = mutableListOf<String>()
+        for (line in all) {
+            val t = line.text.trim()
+            val norm = t.lowercase().trim('.', ',', ':', ';', '!', '?')
+            val b = line.boundingBox
+            if (norm.length in 2..10 && !norm.contains(' ') && b != null && bmpW > 0 && bmpH > 0) {
+                val topBucket = (b.top * 20) / bmpH
+                val leftBucket = (b.left * 20) / bmpW
+                shortCandidates.add("$norm@$topBucket,$leftBucket" to norm)
+            } else {
+                otherTexts.add(t)
+            }
+        }
+        val otherJoined = otherTexts.joinToString(" ").trim()
+        if (otherJoined.isNotEmpty() && Lang.similarity(otherJoined, lastWatermarkContext) < 0.75) {
+            lastWatermarkContext = otherJoined
+            val presentKeys = shortCandidates.map { it.first }.toSet()
+            // ล้างคีย์ที่หายไปแล้วออกจากตัวนับ
+            staticLineHits.keys.retainAll(presentKeys)
+            for ((key, norm) in shortCandidates) {
+                val hits = (staticLineHits[key] ?: 0) + 1
+                staticLineHits[key] = hits
+                if (hits >= WATERMARK_MIN_CHANGES) {
+                    detectedWatermarks.add(norm)
+                }
+            }
+        }
+
+        val ignoreTokens = LinkedHashSet<String>().apply {
+            addAll(prefs.ignoreWordList())
+            addAll(detectedWatermarks)
+        }
+
+        // กรองบรรทัดที่เป็นลายน้ำล้วนๆ ออกก่อนคำนวณความสูงซับหลัก
+        val nonWatermark = all.filter { line ->
+            val stripped = Lang.stripWatermarkTokens(line.text.trim(), ignoreTokens)
+            stripped.count { it.isLetter() } >= minLetters
+        }
+        if (nonWatermark.isEmpty()) return "" to null
+
         // ตัวอักษรที่เล็กกว่าซับหลักมาก (โลโก้ เครดิต ข้อความประกอบ) ไม่นับเป็นซับ
-        val maxH = all.maxOf { it.boundingBox?.height() ?: 0 }
-        val lines = all
+        val maxH = nonWatermark.maxOf { it.boundingBox?.height() ?: 0 }
+        val lines = nonWatermark
             .filter { (it.boundingBox?.height() ?: maxH) >= maxH * 0.55 }
             .sortedBy { it.boundingBox?.top ?: 0 }
         var bounds: Rect? = null
@@ -604,8 +676,12 @@ class OverlayService : Service() {
             val b = l.boundingBox ?: continue
             if (bounds == null) bounds = Rect(b) else bounds.union(b)
         }
-        val fixed = lines.map { Lang.fixLine(it.text, lang) }.filter { it.isNotBlank() }
-        return Lang.joinLines(fixed, lang) to bounds
+        val fixed = lines
+            .map { Lang.stripWatermarkTokens(Lang.fixLine(it.text, lang), ignoreTokens) }
+            .filter { it.isNotBlank() }
+        val joined = Lang.joinLines(fixed, lang)
+        if (Lang.isGibberish(joined, lang)) return "" to null
+        return joined to bounds
     }
 
     private fun handleText(text: String, bounds: Rect?, fromAuto: Boolean) {
@@ -632,9 +708,23 @@ class OverlayService : Service() {
             done()
             return
         }
-        // แปลทันทีที่อ่านได้ชัดเจน ลดความหน่วงไม่ต้องรอเฟรมถัดไป
-        pendingText = null
-        translateConfirmed(text, bounds)
+        // ถ้ามีคำแปลในแคชแล้ว แสดงทันทีไม่ต้องรอเฟรมถัดไป
+        if (cache.get(text) != null) {
+            pendingText = null
+            translateConfirmed(text, bounds)
+            return
+        }
+        // รอซับนิ่ง 2 เฟรมติดกัน (ป้องกันยิง AI รัวๆ ตอนซับกำลังเฟดหรือเปลี่ยนประโยค)
+        val prev = pendingText
+        if (prev != null && Lang.similarity(text, prev) >= STABLE_SIMILARITY) {
+            val chosen = if (text.length >= prev.length) text else prev
+            pendingText = null
+            translateConfirmed(chosen, bounds)
+        } else {
+            pendingText = text
+            pendingBounds = bounds
+            done()
+        }
     }
 
     private fun translateConfirmed(text: String, bounds: Rect?) {
@@ -648,26 +738,42 @@ class OverlayService : Service() {
 
         val g = gemini
         if (g != null) {
+            // ช่วงพัก Cooldown หลังติดโควตา 429 → ใช้ตัวแปลออฟไลน์ชั่วคราวโดยไม่เก็บลงแคช/บริบท AI
+            if (SystemClock.elapsedRealtime() < aiCooldownUntil) {
+                translateOffline(text, bounds, saveToContext = false)
+                return
+            }
             // แสดงคำแปลออฟไลน์ทันทีเป็นตัวอย่างระหว่างรอ AI ตอบกลับ
             translateOfflinePreview(text, bounds)
             g.translate(text, lang, recentPairs.toList(), prefs.aiStyle()) { r ->
-                r.onSuccess { onTranslated(text, it, bounds) }
-                    .onFailure { e ->
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastAiErrorToast > 30_000) {
-                            lastAiErrorToast = now
-                            val msg = when ((e as? GeminiTranslator.ApiException)?.code) {
-                                400, 403 -> "API key หรือชื่อรุ่นไม่ถูกต้อง"
-                                429 -> "ใช้ AI เกินโควตา"
-                                else -> "เชื่อมต่อ AI ไม่ได้"
-                            }
-                            toast("$msg • ใช้ตัวแปลออฟไลน์แทน")
-                        }
-                        translateOffline(text, bounds)
+                r.onSuccess { th ->
+                    if (th.isBlank()) {
+                        // AI แจ้งว่าข้อความเป็นขยะ/ลายน้ำ (SKIP) → ไม่ทับคำแปลเดิม
+                        done()
+                    } else {
+                        onTranslated(text, th, bounds, saveToContext = true)
                     }
+                }.onFailure { e ->
+                    val code = (e as? GeminiTranslator.ApiException)?.code
+                    val now = SystemClock.elapsedRealtime()
+                    if (code == 429) {
+                        aiCooldownUntil = now + AI_COOLDOWN_MS
+                    }
+                    if (now - lastAiErrorToast > 30_000) {
+                        lastAiErrorToast = now
+                        val msg = when (code) {
+                            400, 403 -> "API key หรือชื่อรุ่นไม่ถูกต้อง"
+                            429 -> "ใช้ AI เกินโควตา (พัก AI 15 วิ)"
+                            else -> "เชื่อมต่อ AI ไม่ได้"
+                        }
+                        toast("$msg • ใช้ตัวแปลออฟไลน์แทนชั่วคราว")
+                    }
+                    // ไม่บันทึกคำแปล Fallback ลงแคชถาวร/บริบท AI เพื่อไม่ให้บริบทเพี้ยน
+                    translateOffline(text, bounds, saveToContext = false)
+                }
             }
         } else {
-            translateOffline(text, bounds)
+            translateOffline(text, bounds, saveToContext = true)
         }
     }
 
@@ -691,7 +797,7 @@ class OverlayService : Service() {
     }
 
     /** แปลออฟไลน์ทีละบรรทัด (บทสนทนาหลายคนแปลแยกกัน ได้ผลดีกว่าแปลรวด) */
-    private fun translateOffline(text: String, bounds: Rect?) {
+    private fun translateOffline(text: String, bounds: Rect?, saveToContext: Boolean = true) {
         val t = mlTranslator ?: return done()
         val segments = text.split('\n').map { it.removePrefix("- ").trim() }.filter { it.isNotEmpty() }
         val dialogue = segments.size > 1
@@ -704,7 +810,7 @@ class OverlayService : Service() {
         fun next(i: Int) {
             if (i >= segments.size) {
                 val thai = if (dialogue) out.joinToString("\n") { "- $it" } else out.joinToString(" ")
-                onTranslated(text, thai, bounds)
+                onTranslated(text, thai, bounds, saveToContext = saveToContext)
                 return
             }
             t.translate(segments[i])
@@ -716,10 +822,12 @@ class OverlayService : Service() {
             .addOnFailureListener { fail() }
     }
 
-    private fun onTranslated(source: String, thai: String, bounds: Rect?) {
-        cache.put(source, thai)
-        recentPairs.addLast(source to thai)
-        while (recentPairs.size > 4) recentPairs.removeFirst()
+    private fun onTranslated(source: String, thai: String, bounds: Rect?, saveToContext: Boolean = true) {
+        if (saveToContext) {
+            cache.put(source, thai)
+            recentPairs.addLast(source to thai)
+            while (recentPairs.size > RECENT_PAIRS_MAX) recentPairs.removeFirst()
+        }
         showTranslation(thai, bounds)
         done()
         val app = applicationContext
@@ -908,6 +1016,7 @@ class OverlayService : Service() {
         if (auto) {
             lastText = ""
             lastSignature = null
+            resetWatermarkTracker()
             toast("เปิดแปลอัตโนมัติ (แตะปุ่มเพื่อปิด)")
             main.post(autoTick)
         } else {
@@ -1087,6 +1196,7 @@ class OverlayService : Service() {
         bubble?.visibility = View.VISIBLE
         lastText = ""
         lastSignature = null
+        resetWatermarkTracker()
         wakeBubble()
         if (autoBeforePicker && !auto) toggleAuto()
         if (save && !auto) captureAndTranslate(fromAuto = false)

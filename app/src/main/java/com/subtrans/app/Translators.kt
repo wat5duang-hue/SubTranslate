@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
@@ -55,14 +56,22 @@ object Lang {
     )
 
     /**
-     * ปรับความคมชัดของภาพ (เพิ่ม Contrast + แปลงเป็นขาวดำ) ก่อนส่งเข้า ML Kit OCR
-     * ช่วยให้ซับไตเติลแยกจากพื้นหลังที่สว่างหรือมีลายได้ชัดเจนขึ้น
+     * ปรับภาพก่อนส่งเข้า ML Kit OCR:
+     * - ขยายภาพซับขนาดเล็กขึ้น (สูงสุด 2x และกว้างไม่เกิน 1440px) เพื่อลดอาการตัวอักษรติดกัน/เว้นวรรคหาย
+     * - แปลงขาวดำและเพิ่ม Contrast อย่างพอเหมาะ (1.28x) เพื่อไม่ให้ขอบตัวอักษรบางๆ แตกเพี้ยน
      */
     fun enhanceForOcr(src: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val scale = if (src.height < 180) {
+            min(2.0f, 1440f / max(src.width, 1))
+        } else {
+            1.0f
+        }
+        val tw = (src.width * scale).toInt().coerceAtLeast(16)
+        val th = (src.height * scale).toInt().coerceAtLeast(16)
+        val out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val gray = ColorMatrix().apply { setSaturation(0f) }
-        val contrast = 1.45f
+        val contrast = 1.28f
         val translate = (-0.5f * contrast + 0.5f) * 255f
         val cm = ColorMatrix(
             floatArrayOf(
@@ -73,25 +82,76 @@ object Lang {
             )
         )
         gray.postConcat(cm)
-        val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(gray) }
-        canvas.drawBitmap(src, 0f, 0f, paint)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(gray)
+        }
+        val dst = android.graphics.Rect(0, 0, tw, th)
+        canvas.drawBitmap(src, null, dst, paint)
         return out
     }
 
     private val DASH = Regex("^[-–—]\\s*")
     private val MUSIC = Regex("[♪♫♬#]+")
+    private val COMBINING_MARKS = Regex("\\p{Mn}+")
     private val LONE_L = Regex("(?<=^|\\s)l(?=\\s|$|')")
+    private val OCR_I_PREFIX = Regex(
+        "(?<=^|\\s)[ODU0l](?=(?:think|don't|dont|donft|donit|can't|cant|canft|won't|wont|wonft|" +
+            "wasn't|wasnt|guess|tried|need|see|mean|want|know|have|feel|just|really|still|might|even|should)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+    private val OCR_L_BEFORE_VERB = Regex(
+        "(?<=^|\\s)l(?=(?:do|did|am|was|will|would|could|should|have|had|can|see|know|think|want|feel|mean|move|cum)\\b)"
+    )
+    private val OCR_IT_MERGED = Regex(
+        "(?<=^|\\s)(?:It|lt)(?=(?:hurts|went|feels|doesn't|doesnt|won't|wont|looks|seems|is|was|came)\\b)"
+    )
+    private val OCR_T_HURTS = Regex("(?<=^|\\s)(?:t|I|l)hurts\\b", RegexOption.IGNORE_CASE)
+    private val OCR_CONTRACTIONS = listOf(
+        Regex("\\b(?:donft|donit|doniG|dontt)\\b", RegexOption.IGNORE_CASE) to "don't",
+        Regex("\\bcanft\\b", RegexOption.IGNORE_CASE) to "can't",
+        Regex("\\bwonft\\b", RegexOption.IGNORE_CASE) to "won't",
+        Regex("\\bdoesnft\\b", RegexOption.IGNORE_CASE) to "doesn't",
+        Regex("\\bisnit\\b", RegexOption.IGNORE_CASE) to "isn't",
+        Regex("\\bhavenit\\b", RegexOption.IGNORE_CASE) to "haven't",
+        Regex("\\b(?:1'm|l'm|U'm|O'm)\\b") to "I'm",
+        Regex("\\b(?:1'll|l'll|U'll)\\b") to "I'll",
+        Regex("\\b(?:1'd|l'd)\\b") to "I'd",
+        Regex("\\b(?:1've|l've)\\b") to "I've",
+        Regex("\\bWhatshould\\b") to "What should",
+        Regex("\\bwhatshould\\b") to "what should",
+        Regex("\\b(?:Ifyou|fyou)\\b") to "If you",
+        Regex("\\bifyou\\b") to "if you",
+        Regex("\\bAreyou\\b") to "Are you",
+        Regex("\\bareyou\\b") to "are you",
+        Regex("\\bThankyou\\b") to "Thank you",
+        Regex("\\bthankyou\\b") to "thank you",
+        Regex("\\bletme\\b", RegexOption.IGNORE_CASE) to "let me",
+        Regex("\\bkindof\\b", RegexOption.IGNORE_CASE) to "kind of",
+        Regex("\\balot\\b", RegexOption.IGNORE_CASE) to "a lot",
+        Regex("\\brightaway\\b", RegexOption.IGNORE_CASE) to "right away"
+    )
+    private val CONSONANT_RUN = Regex("[bcdfghjklmnpqrstvwxz]{6,}", RegexOption.IGNORE_CASE)
+    private val VOWEL = Regex("[aeiouy]", RegexOption.IGNORE_CASE)
+    private val INTERNAL_CAPS = Regex("[a-z][A-Z]")
 
     /** แก้คำที่ OCR อ่านพลาดบ่อย และทำให้ซับตัวพิมพ์ใหญ่ทั้งบรรทัดแปลได้ดีขึ้น */
     fun fixLine(raw: String, lang: String): String {
         var s = MUSIC.replace(raw, " ").replace(Regex("\\s+"), " ").trim()
         if (lang != "en") return s
-        s = s.replace('|', 'I')
-            .replace("1'm", "I'm")
-            .replace("1'll", "I'll")
-            .replace("1'd", "I'd")
-            .replace("1've", "I've")
+        // ลบเครื่องหมายบนตัวอักษรละตินที่ OCR มักเติมพลาด (เช่น yoúr → your, în → in, Amazıng → Amazing)
+        s = Normalizer.normalize(s, Normalizer.Form.NFD)
+            .let { COMBINING_MARKS.replace(it, "") }
+            .replace('ı', 'i')
+            .replace('|', 'I')
+        for ((rx, rep) in OCR_CONTRACTIONS) {
+            s = rx.replace(s, rep)
+        }
+        s = OCR_I_PREFIX.replace(s, "I ")
+        s = OCR_L_BEFORE_VERB.replace(s, "I ")
+        s = OCR_IT_MERGED.replace(s, "It ")
+        s = OCR_T_HURTS.replace(s, "It hurts")
         s = LONE_L.replace(s, "I")
+        s = s.replace(Regex("\\s+"), " ").trim()
         // ซับ "ALL CAPS" ตัวแปลมักเข้าใจผิดว่าเป็นคำย่อ → แปลงเป็นตัวพิมพ์ปกติ
         val letters = s.count { it.isLetter() }
         if (letters >= 4 && s.none { it.isLowerCase() }) {
@@ -101,6 +161,69 @@ object Lang {
                 .replace(Regex("\\bi'"), "I'")
         }
         return s
+    }
+
+    /**
+     * ตรวจว่าข้อความที่ OCR อ่านได้เป็นขยะ/อักษรพังตอนเปลี่ยนเฟรมหรือไม่
+     * ถ้าเป็นขยะจะข้ามเฟรมนั้น ไม่ส่งแปลและไม่ทับคำแปลเดิมบนจอ
+     */
+    fun isGibberish(text: String, lang: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return true
+        if (lang != "en") return false
+
+        val nonSpace = trimmed.filter { !it.isWhitespace() }
+        if (nonSpace.isEmpty()) return true
+
+        // อักษรแปลกนอกชุด ASCII ปกติ (เช่น Ə, ħ, đ, ð ที่โผล่ตอนภาพเบลอ)
+        val weirdChars = nonSpace.count { ch ->
+            ch.code > 127 && ch !in "—–…“”‘’•·"
+        }
+        if (weirdChars >= 2 || weirdChars.toDouble() / nonSpace.length > 0.12) return true
+
+        // ข้อความสั้นที่มีตัวเลขปนเป็นส่วนใหญ่ (เช่น "Le 669", "tl 669", "il 828")
+        val letters = nonSpace.count { it.isLetter() }
+        val digits = nonSpace.count { it.isDigit() }
+        if (nonSpace.length <= 8 && digits >= 2 && letters <= 3) return true
+
+        val words = trimmed.split(Regex("\\s+"))
+            .map { it.trim { c -> !c.isLetterOrDigit() } }
+            .filter { it.isNotEmpty() }
+        if (words.isEmpty()) return true
+
+        var badWords = 0
+        for (w in words) {
+            val alpha = w.filter { it.isLetter() }
+            val hasMixedDigit = alpha.isNotEmpty() && w.any { it.isDigit() } && w.length >= 4 &&
+                !w.endsWith("st") && !w.endsWith("nd") && !w.endsWith("rd") && !w.endsWith("th") &&
+                !w.endsWith("k", ignoreCase = true) && !w.endsWith("m", ignoreCase = true)
+            val tooLongNoSpace = alpha.length >= 16
+            val strangeCase = INTERNAL_CAPS.findAll(w).count() >= 2 && w.length >= 7
+            val noVowel = alpha.length >= 6 && !VOWEL.containsMatchIn(alpha)
+            val consonantBlob = CONSONANT_RUN.containsMatchIn(alpha)
+            if (hasMixedDigit || tooLongNoSpace || strangeCase || noVowel || consonantBlob) {
+                badWords++
+            }
+        }
+        if (words.size == 1 && badWords == 1) return true
+        if (words.size >= 2 && badWords.toDouble() / words.size >= 0.5) return true
+        return false
+    }
+
+    /** ตัดคำลายน้ำที่ระบุหรือที่ระบบตรวจจับได้ออกจากบรรทัด */
+    fun stripWatermarkTokens(line: String, tokens: Collection<String>): String {
+        if (tokens.isEmpty() || line.isBlank()) return line
+        var s = line
+        for (tok in tokens) {
+            val t = tok.trim()
+            if (t.isEmpty()) continue
+            val rx = Regex("(?:^|(?<=[\\s.,!?]))" + Regex.escape(t) + "(?=$|[\\s.,!?])", RegexOption.IGNORE_CASE)
+            s = rx.replace(s, " ")
+        }
+        return s.replace(Regex("\\s+"), " ").trim().trimEnd('.', ',', ';', ':').let { cleaned ->
+            // คงจุดท้ายประโยคไว้ถ้าประโยคเดิมมีและไม่ได้จบด้วยลายน้ำเปล่าๆ
+            if (cleaned.isEmpty()) "" else cleaned
+        }
     }
 
     /**
@@ -251,6 +374,11 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
         4 -> "This is a game/live stream. Use casual, lively Thai like Thai gamers and streamers; " +
             "keep common gaming terms in their usual Thai or English form (e.g. boss, level, skill)."
         5 -> "This is a children's cartoon or language-learning video. Use simple, short, easy Thai words."
+        6 -> "This is an adult film (18+) for mature audiences. Translate accurately, faithfully, and naturally " +
+            "into colloquial spoken Thai matching the intimacy, tone, and emotion of the scene without censoring " +
+            "or softening explicit terms. Interpret context-dependent words accurately for adult dialogue " +
+            "(e.g. 'hard' → แข็ง, 'come/cum' → เสร็จ/แตก, 'feels good' → รู้สึกดีจัง/เสียวจัง, 'inside' → ข้างใน/เข้าไปแล้ว, " +
+            "'cock' → ควย/อันนั้น/ของนาย matching the speaker's register). Keep pronouns and politeness natural to the relationship."
         else -> "Use natural spoken Thai like professional Thai subtitles."
     }
 
@@ -296,6 +424,19 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
         return cfg
     }
 
+    private fun safetySettings(): JSONArray = JSONArray().apply {
+        val cats = listOf(
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+            "HARM_CATEGORY_CIVIC_INTEGRITY"
+        )
+        for (c in cats) {
+            put(JSONObject().put("category", c).put("threshold", "BLOCK_NONE"))
+        }
+    }
+
     private fun requestText(
         text: String,
         sourceLang: String,
@@ -307,13 +448,15 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append(genreGuide(style.genre)).append('\n')
             append(toneGuide(style.tone)).append('\n')
             append("The text was read from the screen by OCR and may contain recognition errors " +
-                "(wrong letters, missing spaces, stray symbols). Infer the intended words and translate the meaning.\n")
+                "(wrong letters like O/D/U/l for I, missing spaces, stray symbols). Infer the intended words from context and translate the meaning.\n")
+            append("Ignore any stray video watermarks, channel logos, corner numbers, or UI labels that may appear in the OCR text (e.g. 'SUP', '669', website names).\n")
+            append("If the input is purely unintelligible OCR noise, a watermark, or UI text with no subtitle dialogue, output exactly: SKIP\n")
             append("Subtitles are often split mid-sentence. If the current line is an unfinished sentence " +
                 "or continues the previous line, translate it as a natural Thai fragment that flows from the previous translation.\n")
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.\n")
-            append("Translate meaning and intent, not word for word; idioms and slang become natural Thai equivalents.\n")
+            append("Translate meaning and intent, not word for word; idioms, exclamations, and slang become natural spoken Thai (e.g. 'I see' → 'อย่างนี้นี่เอง'/'เข้าใจแล้ว', not 'ฉันเห็น').\n")
             append("If the input has several lines starting with \"- \" (different speakers), output the same number of lines, each starting with \"- \".\n")
-            append("Output ONLY the Thai subtitle text. No quotes, notes, explanations or romanization.")
+            append("Output ONLY the Thai subtitle text (or SKIP). No quotes, notes, explanations or romanization.")
         }
         val prompt = buildString {
             appendContext(this, history, style)
@@ -327,9 +470,11 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
                         .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
                 )
             )
+            .put("safetySettings", safetySettings())
             .put("generationConfig", fastGenerationConfig(0.3, 512))
 
-        return callApi(body)
+        val out = callApi(body)
+        return if (out.equals("SKIP", ignoreCase = true)) "" else out
     }
 
     private fun requestImage(
@@ -342,7 +487,7 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append("You are a professional subtitle reader and translator from ${langName(sourceLang)} into Thai.\n")
             append(genreGuide(style.genre)).append('\n')
             append(toneGuide(style.tone)).append('\n')
-            append("Read ONLY the main subtitle text visible in the image (ignore logos, watermarks, UI buttons or tiny background text).\n")
+            append("Read ONLY the main subtitle text visible in the image (ignore logos, watermarks like 'SUP', UI buttons or tiny background text).\n")
             append("If there is NO subtitle visible in the image, output exactly: NONE\n")
             append("Otherwise, output ONLY a JSON object with keys \"src\" (the original ${langName(sourceLang)} subtitle text) and \"th\" (the natural Thai translation).\n")
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.")
@@ -364,6 +509,7 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("safetySettings", safetySettings())
             .put("generationConfig", fastGenerationConfig(0.2, 512, jsonMode = true))
 
         val raw = callApi(body)
@@ -406,8 +552,18 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
                     .getOrDefault("HTTP $code")
                 throw ApiException(code, msg)
             }
-            val parts = JSONObject(resp).getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts")
+            val root = JSONObject(resp)
+            val candidates = root.optJSONArray("candidates")
+            if (candidates == null || candidates.length() == 0) {
+                val block = root.optJSONObject("promptFeedback")?.optString("blockReason", "") ?: ""
+                throw ApiException(0, if (block.isNotEmpty()) "blocked: $block" else "no candidates")
+            }
+            val first = candidates.getJSONObject(0)
+            val parts = first.optJSONObject("content")?.optJSONArray("parts")
+            if (parts == null || parts.length() == 0) {
+                val reason = first.optString("finishReason", "empty")
+                throw ApiException(0, "empty response ($reason)")
+            }
             val out = StringBuilder()
             for (i in 0 until parts.length()) {
                 val p = parts.getJSONObject(i)

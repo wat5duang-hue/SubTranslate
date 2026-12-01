@@ -453,6 +453,25 @@ class MainActivity : ComponentActivity() {
         }
         pAdv.addView(enhanceSwitch, full())
 
+        header(pAdv, "ตัดลายน้ำ / ข้อความรบกวน")
+        text(
+            pAdv,
+            "แอประบบจะช่วยตัดลายน้ำที่ค้างตำแหน่งเดิมให้อัตโนมัติ และคุณสามารถระบุคำที่ต้องการตัดทิ้งเพิ่มได้ (คั่นด้วยลูกน้ำหรือขึ้นบรรทัดใหม่)",
+            13f, color = 0xFF555555.toInt()
+        )
+        val ignoreEdit = EditText(this).apply {
+            setText(prefs.ignoreWords)
+            hint = "เช่น SUP, Supjav.com"
+            minLines = 2
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        pAdv.addView(ignoreEdit, full())
+        button(pAdv) {
+            prefs.ignoreWords = ignoreEdit.text.toString()
+            toast("บันทึกรายการตัดลายน้ำแล้ว")
+        }.text = "บันทึกรายการตัดลายน้ำ"
+
         text(
             pAdv,
             "หมายเหตุ: Netflix, Disney+ และแอปที่ป้องกันการบันทึกหน้าจอจะเห็นเป็นจอดำ จึงแปลไม่ได้ " +

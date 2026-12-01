@@ -35,16 +35,25 @@ class Prefs(context: Context) {
         const val KEY_TONE = "ai_tone"
         const val KEY_TOPIC = "ai_topic"
         const val KEY_GLOSSARY = "ai_glossary"
+        const val KEY_IGNORE_WORDS = "ignore_words"
 
         /** คีย์ที่เปลี่ยนแล้วต้องล้างแคชคำแปล */
-        val STYLE_KEYS = setOf(KEY_GENRE, KEY_TONE, KEY_TOPIC, KEY_GLOSSARY)
+        val STYLE_KEYS = setOf(KEY_GENRE, KEY_TONE, KEY_TOPIC, KEY_GLOSSARY, KEY_IGNORE_WORDS)
 
         const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
         const val MODEL_ACCURATE = "gemini-3.6-flash"
         const val MODEL_LATEST = "gemini-3.8-flash"
 
         /** ประเภทวิดีโอ (ใช้กับการแปลด้วย AI) */
-        val GENRES = listOf("ทั่วไป", "อนิเมะ/การ์ตูน", "ซีรีส์/หนัง", "สารคดี/ข่าว", "เกม/สตรีม", "การ์ตูนเด็ก/เรียนภาษา")
+        val GENRES = listOf(
+            "ทั่วไป",
+            "อนิเมะ/การ์ตูน",
+            "ซีรีส์/หนัง",
+            "สารคดี/ข่าว",
+            "เกม/สตรีม",
+            "การ์ตูนเด็ก/เรียนภาษา",
+            "หนังผู้ใหญ่ (18+)"
+        )
         val TONES = listOf("เป็นกันเอง", "สุภาพ")
         private const val KEY_REGION_P = "region_portrait"
         private const val KEY_REGION_L = "region_landscape"
@@ -167,6 +176,16 @@ class Prefs(context: Context) {
     var glossary: String
         get() = sp.getString(KEY_GLOSSARY, "") ?: ""
         set(v) = sp.edit().putString(KEY_GLOSSARY, v.trim()).apply()
+
+    /** คำ/ลายน้ำที่ต้องการให้ตัดออกจาก OCR อัตโนมัติ (คั่นด้วยลูกน้ำหรือขึ้นบรรทัดใหม่) */
+    var ignoreWords: String
+        get() = sp.getString(KEY_IGNORE_WORDS, "") ?: ""
+        set(v) = sp.edit().putString(KEY_IGNORE_WORDS, v.trim()).apply()
+
+    fun ignoreWordList(): List<String> = ignoreWords
+        .split(',', '\n', ';')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
 
     fun aiStyle() = GeminiTranslator.Style(genre, tone, topic, glossary)
 
