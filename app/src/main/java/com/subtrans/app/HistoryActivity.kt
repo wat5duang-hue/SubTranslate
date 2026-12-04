@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -65,7 +66,8 @@ class HistoryActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         bar.addView(TextView(this).apply {
-            text = "แตะรายการเพื่อคัดลอก"
+            text = "แตะ = คัดลอก • กดค้าง = แก้และจำถาวร"
+            textSize = 13f
             setTextColor(0xFF666666.toInt())
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(Button(this).apply {
@@ -127,9 +129,46 @@ class HistoryActivity : Activity() {
                 cm.setPrimaryClip(ClipData.newPlainText("คำแปล", "${e.source}\n${e.thai}"))
                 Toast.makeText(this@HistoryActivity, "คัดลอกแล้ว", Toast.LENGTH_SHORT).show()
             }
+            setOnItemLongClickListener { _, _, p, _ ->
+                showEditMemoryDialog(items[p])
+                true
+            }
         }
         root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
+    }
+
+    private fun showEditMemoryDialog(entry: HistoryStore.Entry) {
+        val prefs = Prefs(this)
+        val input = EditText(this).apply {
+            setText(entry.thai)
+            setSelection(entry.thai.length)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(TextView(context).apply {
+                text = "ต้นฉบับ: ${entry.source}"
+                textSize = 14f
+                setTextColor(0xFF555555.toInt())
+                setPadding(0, 0, 0, dp(8))
+            })
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("แก้ไขคำแปลและจำถาวร")
+            .setView(box)
+            .setPositiveButton("บันทึกและจำ") { _, _ ->
+                val newThai = input.text.toString().trim()
+                if (newThai.isNotEmpty()) {
+                    PhraseMemory.learn(this, prefs.sourceLang, prefs.genre, entry.source, newThai, force = true)
+                    HistoryStore.update(this, entry.time, newThai)
+                    reload()
+                    Toast.makeText(this, "จำคำแปลนี้ไว้ถาวรแล้ว", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
     }
 
     private fun showExportDialog() {

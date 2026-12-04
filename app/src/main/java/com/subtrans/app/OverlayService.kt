@@ -79,11 +79,13 @@ class OverlayService : Service() {
         private const val SAME_TEXT_SIMILARITY = 0.8
         private const val STABLE_SIMILARITY = 0.85
         private const val MIN_LINE_CONFIDENCE = 0.45f
+        private const val HIGH_CONFIDENCE_INSTANT = 0.72f
         private const val FRAME_DIFF_THRESHOLD = 4.0
         private const val BUBBLE_FADE_MS = 3000L
         private const val BUSY_TIMEOUT_MS = 10_000L
-        private const val AI_COOLDOWN_MS = 15_000L
-        private const val RECENT_PAIRS_MAX = 8
+        private const val AI_COOLDOWN_SHORT_MS = 8_000L
+        private const val AI_COOLDOWN_LONG_MS = 15_000L
+        private const val RECENT_PAIRS_MAX = 5
         private const val WATERMARK_MIN_CHANGES = 4
         private const val COLOR_IDLE = 0xFF1E88E5.toInt()
         private const val COLOR_AUTO = 0xFF43A047.toInt()
@@ -132,6 +134,7 @@ class OverlayService : Service() {
     private var pendingBounds: Rect? = null
     private var lastAiErrorToast = 0L
     private var aiCooldownUntil = 0L
+    private var consecutive429 = 0
     private val staticLineHits = LinkedHashMap<String, Int>()
     private val detectedWatermarks = LinkedHashSet<String>()
     private var lastWatermarkContext = ""
@@ -295,6 +298,7 @@ class OverlayService : Service() {
         gemini?.close()
         gemini = if (prefs.aiOn && prefs.aiKey.isNotBlank()) GeminiTranslator(prefs.aiKey, prefs.aiModel) else null
         aiCooldownUntil = 0L
+        consecutive429 = 0
         cache.clear()
         lastText = ""
     }
@@ -541,13 +545,12 @@ class OverlayService : Service() {
                 }
                 if (unchanged) {
                     ocrBmp.recycle()
+                    done()
                     // ภาพนิ่งแล้ว = ซับที่รอยืนยันอยู่นิ่งแล้ว → แปลได้เลย
                     val p = pendingText
                     if (p != null) {
                         pendingText = null
                         translateConfirmed(p, pendingBounds)
-                    } else {
-                        done()
                     }
                     return@onMain
                 }
@@ -557,7 +560,7 @@ class OverlayService : Service() {
                 val scaleY = if (bmpH > 0 && origH > 0) origH.toFloat() / bmpH else 1f
                 rec.process(InputImage.fromBitmap(ocrBmp, 0))
                     .addOnSuccessListener { result ->
-                        val (text, rawBounds) = cleanText(result, bmpW, bmpH)
+                        val (text, rawBounds, avgConf) = cleanText(result, bmpW, bmpH)
                         val bounds = rawBounds?.let {
                             Rect(
                                 (it.left * scaleX).toInt() + grab.left,
@@ -566,7 +569,9 @@ class OverlayService : Service() {
                                 (it.bottom * scaleY).toInt() + grab.top
                             )
                         }
-                        handleText(text, bounds, fromAuto)
+                        // ปลดล็อก OCR ทันที เพื่อให้สแกนซับถัดไปได้โดยไม่ค้างรอเน็ตจาก AI
+                        done()
+                        handleText(text, bounds, avgConf, fromAuto)
                     }
                     .addOnFailureListener {
                         done()
@@ -614,15 +619,15 @@ class OverlayService : Service() {
         }
     }
 
-    /** รวมบรรทัดซับเป็นข้อความเดียว ตัดลายน้ำ/ขยะ OCR และคืนกรอบรวมของซับ (พิกัดในภาพที่ตัด) */
-    private fun cleanText(result: Text, bmpW: Int, bmpH: Int): Pair<String, Rect?> {
+    /** รวมบรรทัดซับเป็นข้อความเดียว ตัดลายน้ำ/ขยะ OCR และคืน (ข้อความ, กรอบซับ, ความมั่นใจเฉลี่ย) */
+    private fun cleanText(result: Text, bmpW: Int, bmpH: Int): Triple<String, Rect?, Float> {
         val cjk = Lang.isCjk(lang)
         val minLetters = if (cjk) 1 else 2
         val all = result.textBlocks.flatMap { it.lines }
             // ตัดบรรทัดที่ OCR ไม่มั่นใจ (มักเป็นซับที่กำลังจางหาย หรือลายพื้นหลัง)
             .filter { line -> line.confidence <= 0f || line.confidence >= MIN_LINE_CONFIDENCE }
             .filter { line -> line.text.trim().count { it.isLetter() } >= minLetters }
-        if (all.isEmpty()) return "" to null
+        if (all.isEmpty()) return Triple("", null, 0f)
 
         // ตรวจจับลายน้ำที่ค้างตำแหน่งเดิมข้ามหลายประโยค (เช่น "SUP")
         val shortCandidates = mutableListOf<Pair<String, String>>() // key -> normText
@@ -664,7 +669,7 @@ class OverlayService : Service() {
             val stripped = Lang.stripWatermarkTokens(line.text.trim(), ignoreTokens)
             stripped.count { it.isLetter() } >= minLetters
         }
-        if (nonWatermark.isEmpty()) return "" to null
+        if (nonWatermark.isEmpty()) return Triple("", null, 0f)
 
         // ตัวอักษรที่เล็กกว่าซับหลักมาก (โลโก้ เครดิต ข้อความประกอบ) ไม่นับเป็นซับ
         val maxH = nonWatermark.maxOf { it.boundingBox?.height() ?: 0 }
@@ -672,22 +677,28 @@ class OverlayService : Service() {
             .filter { (it.boundingBox?.height() ?: maxH) >= maxH * 0.55 }
             .sortedBy { it.boundingBox?.top ?: 0 }
         var bounds: Rect? = null
+        var confSum = 0f
+        var confCount = 0
         for (l in lines) {
             val b = l.boundingBox ?: continue
             if (bounds == null) bounds = Rect(b) else bounds.union(b)
+            if (l.confidence > 0f) {
+                confSum += l.confidence
+                confCount++
+            }
         }
+        val avgConf = if (confCount > 0) confSum / confCount else 0f
         val fixed = lines
             .map { Lang.stripWatermarkTokens(Lang.fixLine(it.text, lang), ignoreTokens) }
             .filter { it.isNotBlank() }
         val joined = Lang.joinLines(fixed, lang)
-        if (Lang.isGibberish(joined, lang)) return "" to null
-        return joined to bounds
+        if (Lang.isGibberish(joined, lang)) return Triple("", null, 0f)
+        return Triple(joined, bounds, avgConf)
     }
 
-    private fun handleText(text: String, bounds: Rect?, fromAuto: Boolean) {
+    private fun handleText(text: String, bounds: Rect?, avgConf: Float, fromAuto: Boolean) {
         if (text.isEmpty()) {
             pendingText = null
-            done()
             if (fromAuto) {
                 emptyCount++
                 if (emptyCount >= 4) box?.visibility = View.GONE
@@ -705,16 +716,19 @@ class OverlayService : Service() {
         // ซับเดิม (OCR อาจอ่านต่างกันนิดหน่อย) → ไม่ต้องแปลใหม่
         if (Lang.similarity(text, lastText) >= SAME_TEXT_SIMILARITY) {
             pendingText = null
-            done()
             return
         }
-        // ถ้ามีคำแปลในแคชแล้ว แสดงทันทีไม่ต้องรอเฟรมถัดไป
-        if (cache.get(text) != null) {
+        // คำสั้น/ความจำถาวร/ชุดคำศัพท์ในตัว/แคช หรือ OCR มั่นใจสูง → แปลทันทีในเฟรมแรก (ลดความหน่วง)
+        if (PhraseMemory.lookup(applicationContext, lang, prefs.genre, text) != null ||
+            Lang.instantTranslate(text, lang) != null ||
+            cache.get(text) != null ||
+            avgConf >= HIGH_CONFIDENCE_INSTANT
+        ) {
             pendingText = null
             translateConfirmed(text, bounds)
             return
         }
-        // รอซับนิ่ง 2 เฟรมติดกัน (ป้องกันยิง AI รัวๆ ตอนซับกำลังเฟดหรือเปลี่ยนประโยค)
+        // ถ้า OCR ไม่ค่อยมั่นใจ (ซับกำลังเฟด/ภาพเบลอ) → รอยืนยัน 1 เฟรมเพื่อไม่ให้ยิงขยะ
         val prev = pendingText
         if (prev != null && Lang.similarity(text, prev) >= STABLE_SIMILARITY) {
             val chosen = if (text.length >= prev.length) text else prev
@@ -723,50 +737,67 @@ class OverlayService : Service() {
         } else {
             pendingText = text
             pendingBounds = bounds
-            done()
         }
     }
 
     private fun translateConfirmed(text: String, bounds: Rect?) {
         lastText = text
 
+        // 1. ความจำถาวร (คำที่ AI เคยแปลไว้/คำที่ผู้ใช้แก้เอง) + ชุดประโยค 18+ ในตัว (0ms ไม่เสียโควตา AI)
+        PhraseMemory.lookup(applicationContext, lang, prefs.genre, text)?.let {
+            showTranslation(it, bounds)
+            return
+        }
+
+        // 2. แปลคำสั้น/เสียงอุทานทั่วไปใน 0ms ไม่เสียโควตา AI
+        Lang.instantTranslate(text, lang)?.let {
+            showTranslation(it, bounds)
+            return
+        }
+
+        // 3. แคชคำแปลใน RAM (แบบยืดหยุ่นไม่สนจุด/ช่องว่าง)
         cache.get(text)?.let {
             showTranslation(it, bounds)
-            done()
             return
         }
 
         val g = gemini
         if (g != null) {
+            val now = SystemClock.elapsedRealtime()
             // ช่วงพัก Cooldown หลังติดโควตา 429 → ใช้ตัวแปลออฟไลน์ชั่วคราวโดยไม่เก็บลงแคช/บริบท AI
-            if (SystemClock.elapsedRealtime() < aiCooldownUntil) {
+            if (now < aiCooldownUntil) {
+                setBubbleColor()
                 translateOffline(text, bounds, saveToContext = false)
                 return
             }
-            // แสดงคำแปลออฟไลน์ทันทีเป็นตัวอย่างระหว่างรอ AI ตอบกลับ
-            translateOfflinePreview(text, bounds)
+            // ไม่แสดงคำแปล ML Kit ออฟไลน์ทับก่อน เพื่อไม่ให้เห็นคำแปลมั่วแวบไปมา — รอ AI ตอบตรงๆ
             g.translate(text, lang, recentPairs.toList(), prefs.aiStyle()) { r ->
                 r.onSuccess { th ->
-                    if (th.isBlank()) {
-                        // AI แจ้งว่าข้อความเป็นขยะ/ลายน้ำ (SKIP) → ไม่ทับคำแปลเดิม
-                        done()
-                    } else {
+                    consecutive429 = 0
+                    setBubbleColor()
+                    if (th.isNotBlank()) {
                         onTranslated(text, th, bounds, saveToContext = true)
                     }
                 }.onFailure { e ->
                     val code = (e as? GeminiTranslator.ApiException)?.code
-                    val now = SystemClock.elapsedRealtime()
+                    val errNow = SystemClock.elapsedRealtime()
                     if (code == 429) {
-                        aiCooldownUntil = now + AI_COOLDOWN_MS
-                    }
-                    if (now - lastAiErrorToast > 30_000) {
-                        lastAiErrorToast = now
+                        consecutive429++
+                        val waitMs = if (consecutive429 <= 1) AI_COOLDOWN_SHORT_MS else AI_COOLDOWN_LONG_MS
+                        aiCooldownUntil = errNow + waitMs
+                        setBubbleColor()
+                        // โหมดออโต้ไม่เด้ง Toast ด้านล่าง (กัน Toast ทับซับจน OCR อ่านเพี้ยน)
+                        if (!auto && errNow - lastAiErrorToast > 30_000) {
+                            lastAiErrorToast = errNow
+                            toast("ใช้ AI เกินโควตา พัก ${waitMs / 1000} วิ")
+                        }
+                    } else if (errNow - lastAiErrorToast > 30_000) {
+                        lastAiErrorToast = errNow
                         val msg = when (code) {
                             400, 403 -> "API key หรือชื่อรุ่นไม่ถูกต้อง"
-                            429 -> "ใช้ AI เกินโควตา (พัก AI 15 วิ)"
                             else -> "เชื่อมต่อ AI ไม่ได้"
                         }
-                        toast("$msg • ใช้ตัวแปลออฟไลน์แทนชั่วคราว")
+                        if (!auto || code == 400 || code == 403) toast(msg)
                     }
                     // ไม่บันทึกคำแปล Fallback ลงแคชถาวร/บริบท AI เพื่อไม่ให้บริบทเพี้ยน
                     translateOffline(text, bounds, saveToContext = false)
@@ -831,7 +862,13 @@ class OverlayService : Service() {
         showTranslation(thai, bounds)
         done()
         val app = applicationContext
-        bg.post { HistoryStore.add(app, source, thai) }
+        val learnAi = saveToContext && gemini != null
+        val curLang = lang
+        val curGenre = prefs.genre
+        bg.post {
+            HistoryStore.add(app, source, thai)
+            if (learnAi) PhraseMemory.learn(app, curLang, curGenre, source, thai)
+        }
     }
 
     private fun done() {
@@ -948,14 +985,17 @@ class OverlayService : Service() {
 
     private fun setBubbleColor() {
         val b = bubble ?: return
+        val inCooldown = gemini != null && SystemClock.elapsedRealtime() < aiCooldownUntil
         val color = when {
             paused -> COLOR_PAUSED
+            inCooldown -> COLOR_BUSY
             busy && !auto -> COLOR_BUSY
             auto -> COLOR_AUTO
             else -> COLOR_IDLE
         }
         b.text = when {
             paused -> "พัก"
+            inCooldown -> "พักAI"
             auto -> "ออโต้"
             else -> "แปล"
         }

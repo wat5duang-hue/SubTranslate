@@ -29,6 +29,16 @@ object HistoryStore {
     }
 
     @Synchronized
+    fun update(ctx: Context, time: Long, newThai: String) {
+        val list = ensure(ctx)
+        val idx = list.indexOfFirst { it.time == time }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(thai = newThai)
+            save(ctx, list)
+        }
+    }
+
+    @Synchronized
     fun clear(ctx: Context) {
         ensure(ctx).clear()
         file(ctx).delete()

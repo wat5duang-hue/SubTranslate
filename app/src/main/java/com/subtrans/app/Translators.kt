@@ -61,8 +61,8 @@ object Lang {
      * - แปลงขาวดำและเพิ่ม Contrast อย่างพอเหมาะ (1.28x) เพื่อไม่ให้ขอบตัวอักษรบางๆ แตกเพี้ยน
      */
     fun enhanceForOcr(src: Bitmap): Bitmap {
-        val scale = if (src.height < 180) {
-            min(2.0f, 1440f / max(src.width, 1))
+        val scale = if (src.height < 140) {
+            min(1.8f, 1080f / max(src.width, 1))
         } else {
             1.0f
         }
@@ -137,7 +137,12 @@ object Lang {
     /** แก้คำที่ OCR อ่านพลาดบ่อย และทำให้ซับตัวพิมพ์ใหญ่ทั้งบรรทัดแปลได้ดีขึ้น */
     fun fixLine(raw: String, lang: String): String {
         var s = MUSIC.replace(raw, " ").replace(Regex("\\s+"), " ").trim()
-        if (lang != "en") return s
+        if (lang != "en") {
+            // ตัดสัญลักษณ์ขอบซับที่ OCR มักอ่านติดมาในภาษาจีน/ญี่ปุ่น/เกาหลี เช่น |你, 「你怎么了
+            return s.trimStart('|', '｜', '「', '『', '(', '（', '”', '“', '•', '·')
+                .trimEnd('|', '｜', '」', '』', '、')
+                .trim()
+        }
         // ลบเครื่องหมายบนตัวอักษรละตินที่ OCR มักเติมพลาด (เช่น yoúr → your, în → in, Amazıng → Amazing)
         s = Normalizer.normalize(s, Normalizer.Form.NFD)
             .let { COMBINING_MARKS.replace(it, "") }
@@ -171,6 +176,14 @@ object Lang {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
         if (lang != "en") return false
+
+        // ตัดหน้าปุ่มเว็บวิดีโอ เช่น "Mirror 1 Mirror 2 Download (3)"
+        val lower = trimmed.lowercase()
+        if (lower.contains("mirror 1") || lower.contains("mirror 2") ||
+            (lower.contains("mirror") && lower.contains("download")) ||
+            lower.contains("remote desktop") || lower.contains("ai 153") ||
+            lower.contains("laulanon") || lower.contains("lauleon")
+        ) return true
 
         val nonSpace = trimmed.filter { !it.isWhitespace() }
         if (nonSpace.isEmpty()) return true
@@ -242,6 +255,112 @@ object Lang {
         return segs.filter { it.isNotBlank() }.joinToString("\n") { "- $it" }
     }
 
+    private val REPEAT_CHAR = Regex("(.)\\1{2,}")
+    private val NON_KEY_CHAR = Regex("[\\s.,!?;:'\"“”‘’()\\[\\]{}\\-–—…|｜「」『』。，！？、]+")
+
+    /** สร้างคีย์มาตรฐานสำหรับแคช (ไม่สนจุด/ช่องว่าง/ตัวซ้ำยาวๆ เช่น 啊啊啊啊 → 啊啊) */
+    fun normalizeKey(text: String): String {
+        val collapsed = REPEAT_CHAR.replace(text.lowercase(), "$1$1")
+        return NON_KEY_CHAR.replace(collapsed, "")
+    }
+
+    private val INSTANT_EN = mapOf(
+        "yes" to "ใช่",
+        "yeah" to "อือ",
+        "no" to "ไม่",
+        "nonono" to "ไม่ๆๆ",
+        "okay" to "โอเค",
+        "ok" to "โอเค",
+        "wait" to "เดี๋ยวก่อน",
+        "waitamoment" to "รอแป๊บนะ",
+        "pleasewait" to "รอแป๊บนะ",
+        "pleasewaitamoment" to "รอแป๊บเดียวนะ",
+        "sorry" to "ขอโทษนะ",
+        "imsorry" to "ขอโทษนะ",
+        "thankyou" to "ขอบคุณนะ",
+        "thanks" to "ขอบคุณนะ",
+        "thankyousomuch" to "ขอบคุณมากนะ",
+        "really" to "จริงเหรอ",
+        "noway" to "บ้าน่า",
+        "isee" to "เข้าใจแล้วล่ะ",
+        "understood" to "เข้าใจแล้ว",
+        "itsokay" to "ไม่เป็นไร",
+        "itsfine" to "ไม่เป็นไรหรอก",
+        "imokay" to "ฉันโอเค",
+        "areyouokay" to "ไหวไหม",
+        "isitokay" to "แบบนี้โอเคไหม",
+        "ithurts" to "เจ็บจัง",
+        "hurts" to "เจ็บ",
+        "feelsgood" to "รู้สึกดีจัง",
+        "itfeelsgood" to "รู้สึกดีจัง",
+        "amazing" to "สุดยอดเลย",
+        "embarrassing" to "น่าอายจัง",
+        "huh" to "หืม?",
+        "hm" to "หืม?",
+        "hmm" to "อืม...",
+        "ah" to "อ๊ะ",
+        "ahh" to "อ๊า...",
+        "oh" to "อ๊ะ",
+        "ohh" to "อ๊า...",
+        "ohoh" to "อ๊า... อ๊า...",
+        "uhuh" to "อื้อ อื้อ",
+        "ohmygod" to "โอ้โห",
+        "me" to "ฉันเหรอ?",
+        "here" to "ตรงนี้เหรอ?",
+        "where" to "ตรงไหน?",
+        "more" to "อีกเหรอ?",
+        "onemoretime" to "อีกรอบนะ"
+    )
+
+    private val INSTANT_ZH = mapOf(
+        "啊" to "อ๊า",
+        "啊啊" to "อ๊าา...",
+        "嗯" to "อื้ม",
+        "嗯嗯" to "อื้มๆ",
+        "不要" to "ไม่เอา",
+        "不行" to "ไม่ไหว",
+        "不行了" to "ไม่ไหวแล้ว",
+        "我不行" to "ฉันไม่ไหวแล้ว",
+        "我不行了" to "ฉันไม่ไหวแล้ว",
+        "受不了" to "ไม่ไหวแล้ว",
+        "我受不了" to "ฉันไม่ไหวแล้ว",
+        "啊受不了了" to "อ๊า ไม่ไหวแล้ว",
+        "疼" to "เจ็บ",
+        "好疼" to "เจ็บจัง",
+        "太疼了" to "เจ็บเกินไปแล้ว",
+        "好痛" to "เจ็บจัง",
+        "疼不疼" to "เจ็บไหม",
+        "舒服吗" to "เสียวไหม",
+        "好舒服" to "เสียวจังเลย",
+        "好舒服呀" to "เสียวจังเลย",
+        "慢点" to "ช้าๆ หน่อย",
+        "慢点慢点" to "ช้าๆ หน่อย",
+        "好了" to "เสร็จแล้ว",
+        "好吧" to "ก็ได้",
+        "是吗" to "เหรอ",
+        "真的吗" to "จริงๆ เหรอ",
+        "对啊" to "ใช่เลย",
+        "没有" to "ไม่มี",
+        "有没有" to "มีไหม",
+        "趴下" to "คว่ำลงไป",
+        "不动" to "อย่าขยับนะ",
+        "老公" to "สามีจ๋า"
+    )
+
+    /**
+     * แปลคำสั้น/เสียงอุทานที่พบบ่อยทันทีใน 0ms โดยไม่ต้องเรียก API
+     * ช่วยให้ซับขึ้นทันทีและประหยัดโควตา AI (ลดการติด 429)
+     */
+    fun instantTranslate(text: String, lang: String): String? {
+        val key = normalizeKey(text)
+        if (key.isEmpty()) return null
+        return when (lang) {
+            "en" -> INSTANT_EN[key]
+            "zh" -> INSTANT_ZH[key] ?: INSTANT_EN[key]
+            else -> INSTANT_EN[key]
+        }
+    }
+
     /** ความคล้ายของข้อความ 0..1 (1 = เหมือนกัน) ใช้กันอ่านซับเดิมซ้ำเพราะ OCR พลาดทีละตัว */
     fun similarity(a: String, b: String): Double {
         if (a == b) return 1.0
@@ -264,18 +383,32 @@ object Lang {
     }
 }
 
-/** แคชคำแปลล่าสุด (ซับซ้ำ เช่น "Yes." ไม่ต้องแปลใหม่) */
-class TranslationCache(private val maxSize: Int = 300) {
+/** แคชคำแปลล่าสุดแบบยืดหยุ่น (ไม่สนจุด/ช่องว่าง และรองรับความคล้าย >= 0.90) */
+class TranslationCache(private val maxSize: Int = 400) {
     private val map = object : LinkedHashMap<String, String>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > maxSize
     }
 
     @Synchronized
-    fun get(k: String): String? = map[k]
+    fun get(k: String): String? {
+        val nk = Lang.normalizeKey(k)
+        if (nk.isEmpty()) return null
+        map[nk]?.let { return it }
+        // เทียบแบบใกล้เคียงสำหรับประโยคยาว (กัน OCR เพี้ยน 1-2 ตัวแล้วเสียโควตาแปลใหม่)
+        if (nk.length >= 10) {
+            for ((ek, ev) in map) {
+                if (kotlin.math.abs(ek.length - nk.length) <= 3 && Lang.similarity(ek, nk) >= 0.90) {
+                    return ev
+                }
+            }
+        }
+        return null
+    }
 
     @Synchronized
     fun put(k: String, v: String) {
-        map[k] = v
+        val nk = Lang.normalizeKey(k)
+        if (nk.isNotEmpty()) map[nk] = v
     }
 
     @Synchronized
@@ -387,12 +520,23 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
     else
         "Register: casual and natural. Do not add ครับ/ค่ะ unless the speaker is clearly being polite or formal."
 
-    private fun appendContext(sb: StringBuilder, history: List<Pair<String, String>>, style: Style) {
+    private fun appendContext(
+        sb: StringBuilder,
+        sourceLang: String,
+        history: List<Pair<String, String>>,
+        style: Style
+    ) {
         if (style.topic.isNotBlank()) sb.append("What is being watched: ").append(style.topic).append("\n\n")
-        val terms = style.glossary.lines().map { it.trim() }.filter { it.contains('=') }
-        if (terms.isNotEmpty()) {
-            sb.append("Glossary (always use these Thai renderings):\n")
-            terms.forEach { sb.append("- ").append(it).append('\n') }
+        val builtIn = if (style.genre == PhraseMemory.GENRE_ADULT) {
+            PhraseMemory.builtInAdultGlossary(sourceLang).lines().map { it.trim() }.filter { it.contains('=') }
+        } else {
+            emptyList()
+        }
+        val userTerms = style.glossary.lines().map { it.trim() }.filter { it.contains('=') }
+        val allTerms = builtIn + userTerms
+        if (allTerms.isNotEmpty()) {
+            sb.append("Glossary (always use these Thai renderings; later entries override earlier ones):\n")
+            allTerms.forEach { sb.append("- ").append(it).append('\n') }
             sb.append('\n')
         }
         if (history.isNotEmpty()) {
@@ -456,10 +600,10 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.\n")
             append("Translate meaning and intent, not word for word; idioms, exclamations, and slang become natural spoken Thai (e.g. 'I see' → 'อย่างนี้นี่เอง'/'เข้าใจแล้ว', not 'ฉันเห็น').\n")
             append("If the input has several lines starting with \"- \" (different speakers), output the same number of lines, each starting with \"- \".\n")
-            append("Output ONLY the Thai subtitle text (or SKIP). No quotes, notes, explanations or romanization.")
+            append("Output ONLY ONE best Thai subtitle translation (or SKIP). Never offer multiple alternatives separated by \"/\", never mix stray English letters inside Thai words, and include no quotes, notes or explanations.")
         }
         val prompt = buildString {
-            appendContext(this, history, style)
+            appendContext(this, sourceLang, history, style)
             append("Translate the CURRENT subtitle:\n").append(text)
         }
         val body = JSONObject()
@@ -471,7 +615,7 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
                 )
             )
             .put("safetySettings", safetySettings())
-            .put("generationConfig", fastGenerationConfig(0.3, 512))
+            .put("generationConfig", fastGenerationConfig(0.25, 180))
 
         val out = callApi(body)
         return if (out.equals("SKIP", ignoreCase = true)) "" else out
@@ -493,7 +637,7 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.")
         }
         val prompt = buildString {
-            appendContext(this, history, style)
+            appendContext(this, sourceLang, history, style)
             append("Read the subtitle from this cropped video frame and translate it into Thai.")
         }
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)

@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var modelBtn: Button
     private lateinit var startBtn: Button
     private lateinit var regionLabel: TextView
+    private lateinit var memoryLabel: TextView
     private lateinit var preview: OutlineTextView
 
     private val main = Handler(Looper.getMainLooper())
@@ -472,6 +473,19 @@ class MainActivity : ComponentActivity() {
             toast("บันทึกรายการตัดลายน้ำแล้ว")
         }.text = "บันทึกรายการตัดลายน้ำ"
 
+        header(pAdv, "ความจำคำแปลถาวร (AI จำไว้)")
+        text(
+            pAdv,
+            "คำแปลที่ AI แปลสำเร็จจะถูกจำไว้ในเครื่องอัตโนมัติ รอบหน้าเจอประโยคเดิมจะขึ้นทันทีไม่ต้องรอเน็ต (กดค้างที่รายการในหน้าประวัติเพื่อแก้คำจำได้)",
+            13f, color = 0xFF555555.toInt()
+        )
+        memoryLabel = text(pAdv, "")
+        button(pAdv) {
+            PhraseMemory.clearAll(this)
+            refresh()
+            toast("ล้างความจำคำแปลถาวรทั้งหมดแล้ว")
+        }.text = "ล้างความจำคำแปลถาวร"
+
         text(
             pAdv,
             "หมายเหตุ: Netflix, Disney+ และแอปที่ป้องกันการบันทึกหน้าจอจะเห็นเป็นจอดำ จึงแปลไม่ได้ " +
@@ -496,6 +510,11 @@ class MainActivity : ComponentActivity() {
 
         regionLabel.text = "แนวตั้ง: " + (if (prefs.hasCustomRegion(false)) "กำหนดเอง" else "ค่าเริ่มต้น") +
             "  •  แนวนอน: " + (if (prefs.hasCustomRegion(true)) "กำหนดเอง" else "ค่าเริ่มต้น")
+
+        val memCount = PhraseMemory.count(this, prefs.sourceLang, prefs.genre)
+        val langTitle = Prefs.LANGUAGES[prefs.sourceLang] ?: prefs.sourceLang
+        val genreTitle = Prefs.GENRES.getOrElse(prefs.genre) { "ทั่วไป" }
+        memoryLabel.text = "จำไว้แล้ว ($langTitle • $genreTitle): $memCount ประโยค"
 
         startBtn.text = if (OverlayService.running) "■ หยุดแปลซับ" else "▶ เริ่มแปลซับ"
         updateModelButton()
