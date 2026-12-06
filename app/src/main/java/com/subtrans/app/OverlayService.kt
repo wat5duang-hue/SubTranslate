@@ -85,6 +85,9 @@ class OverlayService : Service() {
         private const val BUSY_TIMEOUT_MS = 10_000L
         private const val AI_COOLDOWN_SHORT_MS = 8_000L
         private const val AI_COOLDOWN_LONG_MS = 15_000L
+        private const val MIN_DISPLAY_BASE_MS = 2_500L
+        private const val MIN_DISPLAY_PER_CHAR_MS = 45L
+        private const val MIN_DISPLAY_MAX_MS = 5_500L
         private const val RECENT_PAIRS_MAX = 5
         private const val WATERMARK_MIN_CHANGES = 4
         private const val COLOR_IDLE = 0xFF1E88E5.toInt()
@@ -146,6 +149,8 @@ class OverlayService : Service() {
     private var autoBeforePicker = false
     private var lastText = ""
     private var emptyCount = 0
+    private var lastShownAt = 0L
+    private var minDisplayMs = MIN_DISPLAY_BASE_MS
     private var rowScratch = ByteArray(0)
 
     private val autoTick = object : Runnable {
@@ -590,7 +595,7 @@ class OverlayService : Service() {
                     done()
                     if (fromAuto) {
                         emptyCount++
-                        if (emptyCount >= 4) box?.visibility = View.GONE
+                        if (emptyCount >= 4 && canHideBox()) box?.visibility = View.GONE
                     } else {
                         toast("ไม่พบซับในบริเวณที่ตั้งไว้")
                     }
@@ -696,12 +701,15 @@ class OverlayService : Service() {
         return Triple(joined, bounds, avgConf)
     }
 
+    private fun canHideBox(): Boolean =
+        SystemClock.elapsedRealtime() - lastShownAt >= minDisplayMs
+
     private fun handleText(text: String, bounds: Rect?, avgConf: Float, fromAuto: Boolean) {
         if (text.isEmpty()) {
             pendingText = null
             if (fromAuto) {
                 emptyCount++
-                if (emptyCount >= 4) box?.visibility = View.GONE
+                if (emptyCount >= 4 && canHideBox()) box?.visibility = View.GONE
             } else {
                 toast("ไม่พบซับในบริเวณที่ตั้งไว้")
             }
@@ -959,6 +967,10 @@ class OverlayService : Service() {
 
     private fun showTranslation(thai: String, bounds: Rect?) {
         val t = box ?: return
+        emptyCount = 0
+        lastShownAt = SystemClock.elapsedRealtime()
+        minDisplayMs = (MIN_DISPLAY_BASE_MS + thai.length * MIN_DISPLAY_PER_CHAR_MS)
+            .coerceIn(MIN_DISPLAY_BASE_MS, MIN_DISPLAY_MAX_MS)
         t.text = thai
         t.visibility = View.VISIBLE
         if (prefs.positionMode == Prefs.POSITION_FOLLOW && bounds != null) {

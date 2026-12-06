@@ -7,15 +7,32 @@ android {
     namespace = "com.subtrans.app"
     compileSdk = 35
 
+    val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+
     defaultConfig {
         applicationId = "com.subtrans.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "3.0"
+        versionCode = (runNumber ?: 1) + 10
+        versionName = if (runNumber != null) "3.1.$runNumber" else "3.1"
+    }
+
+    signingConfigs {
+        val fixedKeystore = file("subtranslate-debug.jks")
+        if (fixedKeystore.exists()) {
+            getByName("debug") {
+                storeFile = fixedKeystore
+                storePassword = "android"
+                keyAlias = "subtranslate"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }

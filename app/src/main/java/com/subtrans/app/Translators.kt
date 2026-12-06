@@ -113,7 +113,11 @@ object Lang {
         Regex("\\bdoesnft\\b", RegexOption.IGNORE_CASE) to "doesn't",
         Regex("\\bisnit\\b", RegexOption.IGNORE_CASE) to "isn't",
         Regex("\\bhavenit\\b", RegexOption.IGNORE_CASE) to "haven't",
-        Regex("\\b(?:1'm|l'm|U'm|O'm)\\b") to "I'm",
+        Regex("\\b(?:1'm|l'm|U'm|O'm|Itm|Tm)\\b") to "I'm",
+        Regex("(?:^|(?<=\\s))(?:Pm|Fm|Hm|m)\\s+(?:sorry|sorty|sorny|sory)\\b", RegexOption.IGNORE_CASE) to "I'm sorry",
+        Regex("(?:^|(?<=\\s))Fm\\s+(?=a\\b|so\\b|really\\b|not\\b|fine\\b|okay\\b)") to "I'm ",
+        Regex("(?:^|(?<=\\s))m\\s+(?=embarrassed\\b|okay\\b|fine\\b|tired\\b|in\\s+trouble\\b)", RegexOption.IGNORE_CASE) to "I'm ",
+        Regex("\\b(?:Dts|Dt's|IEs)\\b") to "It's",
         Regex("\\b(?:1'll|l'll|U'll)\\b") to "I'll",
         Regex("\\b(?:1'd|l'd)\\b") to "I'd",
         Regex("\\b(?:1've|l've)\\b") to "I've",
@@ -177,12 +181,14 @@ object Lang {
         if (trimmed.isEmpty()) return true
         if (lang != "en") return false
 
-        // ตัดหน้าปุ่มเว็บวิดีโอ เช่น "Mirror 1 Mirror 2 Download (3)"
+        // ตัดหน้าปุ่มเว็บวิดีโอ/ปุ่ม Player เช่น "Mirror 1 Mirror 2 Download (3)", "> Powere"
         val lower = trimmed.lowercase()
         if (lower.contains("mirror 1") || lower.contains("mirror 2") ||
             (lower.contains("mirror") && lower.contains("download")) ||
             lower.contains("remote desktop") || lower.contains("ai 153") ||
-            lower.contains("laulanon") || lower.contains("lauleon")
+            lower.contains("laulanon") || lower.contains("lauleon") ||
+            lower.contains("powere") || lower == "power" ||
+            (trimmed.startsWith(">") && trimmed.length <= 16)
         ) return true
 
         val nonSpace = trimmed.filter { !it.isWhitespace() }
@@ -600,7 +606,8 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.\n")
             append("Translate meaning and intent, not word for word; idioms, exclamations, and slang become natural spoken Thai (e.g. 'I see' → 'อย่างนี้นี่เอง'/'เข้าใจแล้ว', not 'ฉันเห็น').\n")
             append("If the input has several lines starting with \"- \" (different speakers), output the same number of lines, each starting with \"- \".\n")
-            append("Output ONLY ONE best Thai subtitle translation (or SKIP). Never offer multiple alternatives separated by \"/\", never mix stray English letters inside Thai words, and include no quotes, notes or explanations.")
+            append("ALWAYS translate into Thai script. NEVER output English sentences or merely fix English OCR typos.\n")
+            append("Output ONLY ONE best Thai subtitle translation (or SKIP). Never offer multiple alternatives separated by \"/\", never mix stray English letters or digits inside Thai words, and include no quotes, notes or explanations.")
         }
         val prompt = buildString {
             appendContext(this, sourceLang, history, style)
@@ -615,10 +622,15 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
                 )
             )
             .put("safetySettings", safetySettings())
-            .put("generationConfig", fastGenerationConfig(0.25, 180))
+            .put("generationConfig", fastGenerationConfig(0.15, 180))
 
         val out = callApi(body)
-        return if (out.equals("SKIP", ignoreCase = true)) "" else out
+        if (out.equals("SKIP", ignoreCase = true)) return ""
+        // กัน AI ตอบกลับเป็นภาษาอังกฤษล้วนโดยไม่แปลเป็นไทย (เช่น "I'm sorry,")
+        if (!out.any { it in '\u0E00'..'\u0E7F' }) {
+            throw ApiException(0, "non-thai output")
+        }
+        return out
     }
 
     private fun requestImage(
