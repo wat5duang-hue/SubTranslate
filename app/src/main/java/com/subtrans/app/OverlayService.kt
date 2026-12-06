@@ -77,10 +77,12 @@ class OverlayService : Service() {
         private const val CHANNEL_ID = "subtrans"
         private const val NOTIFICATION_ID = 1
         private const val SAME_TEXT_SIMILARITY = 0.8
+        private const val SAME_SHORT_SIMILARITY = 0.92
         private const val STABLE_SIMILARITY = 0.85
         private const val MIN_LINE_CONFIDENCE = 0.45f
         private const val HIGH_CONFIDENCE_INSTANT = 0.72f
-        private const val FRAME_DIFF_THRESHOLD = 4.0
+        private const val FRAME_DIFF_THRESHOLD = 1.8
+        private const val FORCE_RESCAN_TICKS = 4
         private const val BUBBLE_FADE_MS = 3000L
         private const val BUSY_TIMEOUT_MS = 10_000L
         private const val AI_COOLDOWN_SHORT_MS = 8_000L
@@ -149,6 +151,8 @@ class OverlayService : Service() {
     private var autoBeforePicker = false
     private var lastText = ""
     private var emptyCount = 0
+    private var unchangedStreak = 0
+    private var visionFallbackOnce = false
     private var lastShownAt = 0L
     private var minDisplayMs = MIN_DISPLAY_BASE_MS
     private var rowScratch = ByteArray(0)
@@ -502,7 +506,9 @@ class OverlayService : Service() {
             }
         val region = prefs.region(landscape)
         val rec = recognizer
-        val useVision = prefs.aiVision && gemini != null
+        val inCooldown = SystemClock.elapsedRealtime() < aiCooldownUntil
+        val useVision = prefs.aiVision && gemini != null && !inCooldown && !visionFallbackOnce
+        if (visionFallbackOnce) visionFallbackOnce = false
         val enhance = prefs.ocrEnhance
 
         bg.post {
@@ -511,12 +517,26 @@ class OverlayService : Service() {
             } catch (e: Exception) {
                 null
             }
-            // ประหยัดแบต: ภาพไม่เปลี่ยน (เช่นหยุดวิดีโอ) → ไม่ต้องอ่านซ้ำ
+            // ตรวจว่าภาพเปลี่ยนหรือไม่ (บังคับอ่านซ้ำทุก 4 รอบกันซับสั้นๆ บนพื้นมืดตกหล่น)
             var unchanged = false
             if (grab != null && fromAuto) {
                 val sig = signature(grab.bitmap)
-                unchanged = sameFrame(lastSignature, sig)
+                val same = sameFrame(lastSignature, sig)
                 lastSignature = sig
+                if (same) {
+                    unchangedStreak++
+                    if (unchangedStreak >= FORCE_RESCAN_TICKS) {
+                        unchangedStreak = 0
+                        unchanged = false
+                    } else {
+                        unchanged = true
+                    }
+                } else {
+                    unchangedStreak = 0
+                    unchanged = false
+                }
+            } else {
+                unchangedStreak = 0
             }
             if (grab != null && !unchanged && useVision) {
                 val bounds = Rect(grab.left, grab.top, grab.left + grab.bitmap.width, grab.top + grab.bitmap.height)
@@ -587,10 +607,18 @@ class OverlayService : Service() {
         }
     }
 
+    private fun isSameSubtitle(a: String, b: String): Boolean {
+        if (b.isEmpty()) return false
+        val threshold = if (minOf(a.length, b.length) < 12) SAME_SHORT_SIMILARITY else SAME_TEXT_SIMILARITY
+        return Lang.similarity(a, b) >= threshold
+    }
+
     private fun translateWithVision(jpeg: ByteArray, bounds: Rect, fromAuto: Boolean) {
         val g = gemini ?: return done()
         g.translateImage(jpeg, lang, recentPairs.toList(), prefs.aiStyle()) { r ->
             r.onSuccess { (src, th) ->
+                consecutive429 = 0
+                setBubbleColor()
                 if (src.isEmpty() || th.isEmpty()) {
                     done()
                     if (fromAuto) {
@@ -601,25 +629,35 @@ class OverlayService : Service() {
                     }
                 } else {
                     emptyCount = 0
-                    if (fromAuto && Lang.similarity(src, lastText) >= SAME_TEXT_SIMILARITY) {
+                    if (fromAuto && isSameSubtitle(src, lastText)) {
                         done()
                     } else {
                         lastText = src
-                        onTranslated(src, th, bounds)
+                        onTranslated(src, th, bounds, saveToContext = true)
                     }
                 }
             }.onFailure { e ->
+                val code = (e as? GeminiTranslator.ApiException)?.code
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastAiErrorToast > 30_000) {
-                    lastAiErrorToast = now
-                    val msg = when ((e as? GeminiTranslator.ApiException)?.code) {
-                        400, 403 -> "API key หรือชื่อรุ่นไม่ถูกต้อง"
-                        429 -> "ใช้ AI เกินโควตา"
-                        else -> "เชื่อมต่อ AI ไม่ได้"
+                if (code == 429) {
+                    consecutive429++
+                    val waitMs = if (consecutive429 <= 1) AI_COOLDOWN_SHORT_MS else AI_COOLDOWN_LONG_MS
+                    aiCooldownUntil = now + waitMs
+                } else if (code == 400 || code == 403 || !fromAuto) {
+                    if (now - lastAiErrorToast > 30_000) {
+                        lastAiErrorToast = now
+                        val msg = when (code) {
+                            400, 403 -> "API key หรือชื่อรุ่นไม่ถูกต้อง"
+                            else -> "เชื่อมต่อ AI ไม่ได้ (สลับไปใช้ OCR แทน)"
+                        }
+                        toast(msg)
                     }
-                    toast(msg)
                 }
+                // ห้ามทิ้งซับ! บังคับรอบถัดไปใช้ OCR แปลแทนทันที ("แปลช้าดีกว่าไม่แปลเลย")
+                visionFallbackOnce = true
+                lastSignature = null
                 done()
+                if (!fromAuto) captureAndTranslate(fromAuto = false)
             }
         }
     }
@@ -722,7 +760,7 @@ class OverlayService : Service() {
             return
         }
         // ซับเดิม (OCR อาจอ่านต่างกันนิดหน่อย) → ไม่ต้องแปลใหม่
-        if (Lang.similarity(text, lastText) >= SAME_TEXT_SIMILARITY) {
+        if (isSameSubtitle(text, lastText)) {
             pendingText = null
             return
         }
@@ -785,6 +823,8 @@ class OverlayService : Service() {
                     setBubbleColor()
                     if (th.isNotBlank()) {
                         onTranslated(text, th, bounds, saveToContext = true)
+                    } else {
+                        lastText = ""
                     }
                 }.onFailure { e ->
                     val code = (e as? GeminiTranslator.ApiException)?.code

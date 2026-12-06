@@ -198,7 +198,7 @@ object Lang {
         val weirdChars = nonSpace.count { ch ->
             ch.code > 127 && ch !in "—–…“”‘’•·"
         }
-        if (weirdChars >= 2 || weirdChars.toDouble() / nonSpace.length > 0.12) return true
+        if (weirdChars >= 3 || weirdChars.toDouble() / nonSpace.length > 0.20) return true
 
         // ข้อความสั้นที่มีตัวเลขปนเป็นส่วนใหญ่ (เช่น "Le 669", "tl 669", "il 828")
         val letters = nonSpace.count { it.isLetter() }
@@ -224,8 +224,8 @@ object Lang {
                 badWords++
             }
         }
-        if (words.size == 1 && badWords == 1) return true
-        if (words.size >= 2 && badWords.toDouble() / words.size >= 0.5) return true
+        if (words.size == 1 && badWords == 1 && words[0].length >= 8) return true
+        if (words.size >= 2 && badWords.toDouble() / words.size >= 0.65) return true
         return false
     }
 
@@ -644,8 +644,8 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             append(genreGuide(style.genre)).append('\n')
             append(toneGuide(style.tone)).append('\n')
             append("Read ONLY the main subtitle text visible in the image (ignore logos, watermarks like 'SUP', UI buttons or tiny background text).\n")
-            append("If there is NO subtitle visible in the image, output exactly: NONE\n")
-            append("Otherwise, output ONLY a JSON object with keys \"src\" (the original ${langName(sourceLang)} subtitle text) and \"th\" (the natural Thai translation).\n")
+            append("If there is NO subtitle visible in the image, output: {\"src\":\"\",\"th\":\"\"}\n")
+            append("Otherwise, output ONLY a JSON object with keys \"src\" (the original ${langName(sourceLang)} subtitle text) and \"th\" (the natural Thai subtitle translation in Thai script).\n")
             append("Keep names, pronouns and terms consistent with the previous translations and the glossary.")
         }
         val prompt = buildString {
@@ -666,7 +666,7 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("safetySettings", safetySettings())
-            .put("generationConfig", fastGenerationConfig(0.2, 512, jsonMode = true))
+            .put("generationConfig", fastGenerationConfig(0.15, 220, jsonMode = true))
 
         val raw = callApi(body)
         if (raw.equals("NONE", ignoreCase = true)) return "" to ""
@@ -674,18 +674,43 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             val obj = JSONObject(raw)
             val src = obj.optString("src", "").trim()
             val th = obj.optString("th", "").trim()
-            if (src.isEmpty() || th.isEmpty()) "" to "" else src to th
+            if (src.isEmpty() || th.isEmpty() ||
+                src.equals("NONE", ignoreCase = true) ||
+                th.equals("NONE", ignoreCase = true)
+            ) "" to "" else src to th
         }.getOrElse {
             // กรณีโมเดลไม่ได้ตอบเป็น JSON ตรงๆ
-            if (raw.contains("NONE", ignoreCase = true) && raw.length < 12) "" to ""
+            if (raw.contains("NONE", ignoreCase = true) && raw.length < 24) "" to ""
             else "" to raw
         }
     }
 
     private fun callApi(
         body: JSONObject,
-        connectTimeout: Int = 8000,
-        readTimeout: Int = 15000
+        connectTimeout: Int = 10000,
+        readTimeout: Int = 20000
+    ): String {
+        var lastError: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                return callApiOnce(body, connectTimeout, readTimeout)
+            } catch (e: ApiException) {
+                // ไม่ลองซ้ำถ้าเป็นคีย์ผิด (400/403) หรือเกินโควตา (429)
+                if (e.code == 400 || e.code == 403 || e.code == 429 || attempt == 1) throw e
+                lastError = e
+            } catch (e: Exception) {
+                if (attempt == 1) throw e
+                lastError = e
+            }
+            runCatching { Thread.sleep(400) }
+        }
+        throw lastError ?: ApiException(0, "network error")
+    }
+
+    private fun callApiOnce(
+        body: JSONObject,
+        connectTimeout: Int,
+        readTimeout: Int
     ): String {
         val url = URL(
             "https://generativelanguage.googleapis.com/v1beta/models/" +
