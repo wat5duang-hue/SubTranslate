@@ -609,8 +609,16 @@ class OverlayService : Service() {
 
     private fun isSameSubtitle(a: String, b: String): Boolean {
         if (b.isEmpty()) return false
-        val threshold = if (minOf(a.length, b.length) < 12) SAME_SHORT_SIMILARITY else SAME_TEXT_SIMILARITY
-        return Lang.similarity(a, b) >= threshold
+        val na = Lang.normalizeKey(a)
+        val nb = Lang.normalizeKey(b)
+        if (na.isNotEmpty() && na == nb) return true
+        val minLen = minOf(na.length, nb.length)
+        val threshold = when {
+            minLen <= 4 -> SAME_SHORT_SIMILARITY
+            minLen < 12 -> 0.85
+            else -> SAME_TEXT_SIMILARITY
+        }
+        return Lang.similarity(na, nb) >= threshold
     }
 
     private fun translateWithVision(jpeg: ByteArray, bounds: Rect, fromAuto: Boolean) {

@@ -137,13 +137,27 @@ object Lang {
     private val CONSONANT_RUN = Regex("[bcdfghjklmnpqrstvwxz]{6,}", RegexOption.IGNORE_CASE)
     private val VOWEL = Regex("[aeiouy]", RegexOption.IGNORE_CASE)
     private val INTERNAL_CAPS = Regex("[a-z][A-Z]")
+    private val CJK_CHAR = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3040-\\u309F\\u30A0-\\u30FF\\uAC00-\\uD7AF]")
+    private val EMBEDDED_DOMAIN = Regex(
+        "(?:https?://)?(?:www\\.)?[a-z0-9]{2,16}\\s*[.,]?\\s*(?:com|co|cn|cc|tv|net|org|cbm|cor|cm)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val CJK_DURATION_BADGE = Regex("[」\\]J]?小?时\\s*\\d+\\s*分钟[A-Za-z0-9\\]\\s]*")
+    private val CJK_AD_BANNER = Regex("(?:观看完整[视視]?[频頻舞]?|看搜|TG搜\\s*[:：]?\\s*[@®e]?[A-Za-z0-9_\\-\\]]*|黄果短剧|果短剧)", RegexOption.IGNORE_CASE)
+    private val LEADING_CJK_JUNK = Regex("^(?:[A-Za-z0-9_./\\-]{2,12}\\s*)+(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\u3040-\\u309F\\u30A0-\\u30FF\\uAC00-\\uD7AF])")
+    private val HTML_TAG = Regex("</?[a-zA-Z][^>]*>")
 
     /** แก้คำที่ OCR อ่านพลาดบ่อย และทำให้ซับตัวพิมพ์ใหญ่ทั้งบรรทัดแปลได้ดีขึ้น */
     fun fixLine(raw: String, lang: String): String {
         var s = MUSIC.replace(raw, " ").replace(Regex("\\s+"), " ").trim()
         if (lang != "en") {
-            // ตัดสัญลักษณ์ขอบซับที่ OCR มักอ่านติดมาในภาษาจีน/ญี่ปุ่น/เกาหลี เช่น |你, 「你怎么了
-            return s.trimStart('|', '｜', '「', '『', '(', '（', '”', '“', '•', '·')
+            // ตัดลายน้ำเว็บ ป้ายเวลาคลิป โฆษณา TG และอักษรอังกฤษขยะที่ติดหัวซับจีน/ญี่ปุ่น/เกาหลี
+            s = EMBEDDED_DOMAIN.replace(s, " ")
+            s = CJK_DURATION_BADGE.replace(s, " ")
+            s = CJK_AD_BANNER.replace(s, " ")
+            s = LEADING_CJK_JUNK.replace(s, "")
+            return s.replace(Regex("\\s+"), " ")
+                .trimStart('|', '｜', '「', '『', '(', '（', '”', '“', '•', '·', '-', ',', '、')
                 .trimEnd('|', '｜', '」', '』', '、')
                 .trim()
         }
@@ -179,17 +193,28 @@ object Lang {
     fun isGibberish(text: String, lang: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
-        if (lang != "en") return false
 
-        // ตัดหน้าปุ่มเว็บวิดีโอ/ปุ่ม Player เช่น "Mirror 1 Mirror 2 Download (3)", "> Powere"
         val lower = trimmed.lowercase()
+        // ตัดป้ายเว็บ/ปุ่ม Player/โฆษณา ทุกภาษา
         if (lower.contains("mirror 1") || lower.contains("mirror 2") ||
             (lower.contains("mirror") && lower.contains("download")) ||
             lower.contains("remote desktop") || lower.contains("ai 153") ||
             lower.contains("laulanon") || lower.contains("lauleon") ||
             lower.contains("powere") || lower == "power" ||
-            (trimmed.startsWith(">") && trimmed.length <= 16)
+            lower.contains("motorexpo") || lower.contains("bilibili") ||
+            lower.contains("hgdhy") || lower.contains("hddj") || lower.contains("huangguo") ||
+            lower.contains("mxvip") || lower.contains("tg搜") ||
+            (trimmed.startsWith(">") && trimmed.length <= 16) ||
+            Regex("^\\d{3,4}p$", RegexOption.IGNORE_CASE).matches(trimmed)
         ) return true
+
+        if (lang != "en") {
+            // โหมดจีน/ญี่ปุ่น/เกาหลี: ถ้าไม่มีตัวอักษร CJK เลย (เช่น t 76, ip5, hg, UOCOm) ให้ข้ามทันที
+            if (isCjk(lang) && !CJK_CHAR.containsMatchIn(trimmed)) {
+                return INSTANT_EN[normalizeKey(trimmed)] == null
+            }
+            return false
+        }
 
         val nonSpace = trimmed.filter { !it.isWhitespace() }
         if (nonSpace.isEmpty()) return true
@@ -366,6 +391,10 @@ object Lang {
             else -> INSTANT_EN[key]
         }
     }
+
+    /** ล้างแท็ก HTML แปลกปลอม (เช่น </div>) ที่ AI อาจเผลอพ่นติดมา */
+    fun cleanAiOutput(raw: String): String =
+        HTML_TAG.replace(raw, "").replace(Regex("\\s+"), " ").trim()
 
     /** ความคล้ายของข้อความ 0..1 (1 = เหมือนกัน) ใช้กันอ่านซับเดิมซ้ำเพราะ OCR พลาดทีละตัว */
     fun similarity(a: String, b: String): Double {
@@ -624,8 +653,8 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
             .put("safetySettings", safetySettings())
             .put("generationConfig", fastGenerationConfig(0.15, 180))
 
-        val out = callApi(body)
-        if (out.equals("SKIP", ignoreCase = true)) return ""
+        val out = Lang.cleanAiOutput(callApi(body))
+        if (out.equals("SKIP", ignoreCase = true) || out.isEmpty()) return ""
         // กัน AI ตอบกลับเป็นภาษาอังกฤษล้วนโดยไม่แปลเป็นไทย (เช่น "I'm sorry,")
         if (!out.any { it in '\u0E00'..'\u0E7F' }) {
             throw ApiException(0, "non-thai output")
